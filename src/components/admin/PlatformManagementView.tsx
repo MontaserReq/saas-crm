@@ -13,10 +13,12 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
 import { useI18n } from "@/lib/i18n/context";
 import { Modal } from "@/components/ui/Modal";
 import { PlatformRecordForm } from "./PlatformRecordForm";
+import { deleteOrganizationAction } from "@/server/actions/platform";
 import { getPlatformResourceAccess } from "@/lib/platform/access";
 import type {
   PlatformRecord,
@@ -57,6 +59,7 @@ const columns: Record<PlatformResource, [string, string, string][]> = {
     ["name", "Plan", "الخطة"],
     ["monthlyPrice", "Monthly", "السعر الشهري"],
     ["annualPrice", "Annual", "السعر السنوي"],
+    ["trialEnabled", "Free trial", "التجربة المجانية"],
     ["pricingVersion", "Price version", "إصدار السعر"],
     ["isActive", "Published", "منشورة"],
   ],
@@ -139,6 +142,11 @@ export function PlatformManagementView({
     record: PlatformRecord | null;
   } | null>(null);
   const [detail, setDetail] = useState<PlatformRecord | null>(null);
+  const [deleteCandidate, setDeleteCandidate] = useState<PlatformRecord | null>(null);
+  const [deletePassword, setDeletePassword] = useState("");
+  const [deleteConfirmation, setDeleteConfirmation] = useState("");
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const [feedback, setFeedback] = useState<{
     success: boolean;
     message: string;
@@ -225,6 +233,30 @@ export function PlatformManagementView({
   const showOverviewStats = ["signups", "health", "analytics"].includes(
     section,
   );
+  const openDelete = (item: PlatformRecord) => {
+    setFeedback(null);
+    setDeleteError("");
+    setDeletePassword("");
+    setDeleteConfirmation("");
+    setDeleteCandidate(item);
+  };
+  const closeDelete = () => {
+    if (!deleteBusy) setDeleteCandidate(null);
+  };
+  async function confirmDelete() {
+    if (!deleteCandidate || deleteConfirmation !== recordName(deleteCandidate) || !deletePassword) return;
+    setDeleteBusy(true);
+    setDeleteError("");
+    const result = await deleteOrganizationAction(String(deleteCandidate.id), deletePassword);
+    if (result.success) {
+      setDeleteCandidate(null);
+      setFeedback({ success: true, message: text("Company and all linked data were permanently deleted.", "تم حذف الشركة وكل البيانات المرتبطة بها نهائيًا.") });
+      router.refresh();
+    } else {
+      setDeleteError(result.error);
+    }
+    setDeleteBusy(false);
+  }
   const signals =
     section === "health"
       ? [
@@ -546,6 +578,16 @@ export function PlatformManagementView({
                               <Pencil className="h-4 w-4" />
                             </button>
                           ) : null}
+                          {resource === "organizations" && access.canDelete && !item.protected && (
+                            <button
+                              className="rounded-lg p-2 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                              aria-label={`${text("Delete permanently", "حذف نهائي")}: ${recordName(item)}`}
+                              title={text("Delete company permanently", "حذف الشركة نهائيًا")}
+                              onClick={() => openDelete(item)}
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -658,6 +700,57 @@ export function PlatformManagementView({
                 </div>
               ))}
           </dl>
+        </Modal>
+      )}
+      {deleteCandidate && (
+        <Modal
+          isOpen
+          onClose={closeDelete}
+          title={text("Permanently delete company", "حذف الشركة نهائيًا")}
+          closeLabel={text("Cancel", "إلغاء")}
+          maxWidth="lg"
+        >
+          <form
+            className="space-y-5"
+            dir={ar ? "rtl" : "ltr"}
+            onSubmit={(event) => { event.preventDefault(); void confirmDelete(); }}
+          >
+            <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200">
+              <p className="font-bold">{text("This cannot be undone.", "هذا الإجراء لا يمكن التراجع عنه.")}</p>
+              <p className="mt-1 leading-6">{text("All company data, integrations, files, members, and history will be removed. Shared user accounts and platform administrator accounts are preserved.", "سيتم حذف كل بيانات الشركة وتكاملاتها وملفاتها وأعضائها وسجلها. سيتم الحفاظ على حسابات المستخدمين المشتركة وحسابات مديري المنصة.")}</p>
+            </div>
+            <label className="block text-sm font-semibold">
+              {text("Type the company name to confirm", "اكتب اسم الشركة للتأكيد")}
+              <input
+                autoFocus
+                value={deleteConfirmation}
+                onChange={(event) => setDeleteConfirmation(event.target.value)}
+                placeholder={recordName(deleteCandidate)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white p-3 text-sm dark:border-slate-700 dark:bg-slate-950"
+                disabled={deleteBusy}
+              />
+            </label>
+            <label className="block text-sm font-semibold">
+              {text("Your password", "كلمة المرور")}
+              <input
+                type="password"
+                value={deletePassword}
+                onChange={(event) => setDeletePassword(event.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white p-3 text-sm dark:border-slate-700 dark:bg-slate-950"
+                required
+                minLength={1}
+                disabled={deleteBusy}
+              />
+            </label>
+            {deleteError && <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">{deleteError}</p>}
+            <div className="flex justify-end gap-2">
+              <button type="button" className={button} onClick={closeDelete} disabled={deleteBusy}>{text("Cancel", "إلغاء")}</button>
+              <button type="submit" className="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-4 py-2 text-sm font-bold text-white disabled:opacity-50" disabled={deleteBusy || deleteConfirmation !== recordName(deleteCandidate) || !deletePassword}>
+                <Trash2 className="h-4 w-4" />
+                {deleteBusy ? text("Deleting…", "جارٍ الحذف…") : text("Delete permanently", "حذف نهائي")}
+              </button>
+            </div>
+          </form>
         </Modal>
       )}
     </div>

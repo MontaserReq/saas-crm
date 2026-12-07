@@ -17,7 +17,7 @@ const resourceAccess: Record<PlatformResource, PlatformResourceAccess> = {
   organizations: {
     canCreate: false,
     canUpdate: true,
-    canDelete: false,
+    canDelete: true,
     mode: "limited",
   },
   users: {

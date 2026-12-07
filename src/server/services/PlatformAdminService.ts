@@ -9,12 +9,14 @@ import { DEFAULT_MODULES, DEFAULT_CLIENT_TYPES, DEFAULT_LEAD_STATUSES, DEFAULT_T
 import type { UserSession } from '@/types';
 import type { PlatformResource, PlatformRecord, PlatformSectionData, PlatformStats } from '@/lib/platform/types';
 import { organizationInput, userInput, planInput, subscriptionInput, trialActivationInput, integrationInput, supportInput, settingInput, aiResearchSettingsInput } from '@/lib/platform/validation';
-import { areKnownPlanFeatureTokens, expandPlanFeatures, parseFeatureOverrides } from '@/lib/platform/entitlements';
+import { areKnownPlanFeatureTokens, expandPlanFeatures, parseFeatureOverrides, parsePlanFeatures, sanitizePlanFeatureTokensForPlan } from '@/lib/platform/entitlements';
 import { getPlatformDefaults } from './PlatformCatalogService';
 import { assertOrganizationUserCapacity } from '@/lib/platform/userCapacity';
 import { AI_RESEARCH_ACTIVE_PROVIDER_SETTING_KEY, AI_RESEARCH_CLEARED_SECRET, AI_RESEARCH_PROVIDERS_SETTING_KEY, AI_RESEARCH_SETTING_KEYS, getAiResearchPlatformSettings } from '@/lib/ai/researchSettings';
 import { sanitizeErrorMessage } from '@/lib/ai/usage';
 import { normalizeManagedIntegrationProvider, type ManagedIntegrationProvider } from '@/lib/integrations/catalog';
+import { randomUUID } from 'crypto';
+import { getStorageProvider } from '@/lib/storage';
 
 export function requirePlatformAdmin(user: UserSession) {
   if (!isPlatformSuperAdmin(user)) throw new Error('Forbidden');
@@ -33,6 +35,96 @@ async function audit(tx: Prisma.TransactionClient, user: UserSession, resource: 
 }
 
 export class PlatformAdminService {
+  static async listOrganizationMessageTargets(user: UserSession) {
+    requirePlatformAdmin(user);
+    const organizations = await prisma.organization.findMany({
+      where: { isActive: true },
+      orderBy: { name: 'asc' },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        language: true,
+        createdAt: true,
+        platformSubscription: { select: { status: true, plan: { select: { name: true } } } },
+        _count: { select: { members: true } },
+      },
+    });
+    return organizations.map((organization) => ({
+      id: organization.id,
+      name: organization.name,
+      slug: organization.slug,
+      language: organization.language,
+      createdAt: organization.createdAt.toISOString(),
+      members: organization._count.members,
+      planName: organization.platformSubscription?.plan.name ?? '',
+      subscriptionStatus: organization.platformSubscription?.status ?? '',
+    }));
+  }
+
+  static async sendOrganizationMessage(user: UserSession, raw: unknown) {
+    requirePlatformAdmin(user);
+    const input = z.object({
+      audience: z.enum(['ALL_ACTIVE', 'SELECTED']),
+      organizationIds: z.array(z.string().trim().min(1).max(100)).max(500).default([]),
+      title: z.string().trim().min(2).max(120),
+      message: z.string().trim().min(2).max(4000),
+    }).superRefine((value, ctx) => {
+      if (value.audience === 'SELECTED' && value.organizationIds.length === 0) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['organizationIds'], message: 'Select at least one company' });
+      }
+    }).parse(raw);
+
+    const organizationWhere = input.audience === 'ALL_ACTIVE'
+      ? { isActive: true }
+      : { isActive: true, id: { in: [...new Set(input.organizationIds)] } };
+    const organizations = await prisma.organization.findMany({
+      where: organizationWhere,
+      select: {
+        id: true,
+        name: true,
+        members: { where: { status: 'ACTIVE', user: { isActive: true } }, select: { userId: true } },
+      },
+    });
+    if (!organizations.length) throw new Error('No active companies matched this message');
+
+    const broadcastId = randomUUID();
+    const notificationData = organizations.flatMap((organization) => organization.members.map((member) => ({
+      organizationId: organization.id,
+      userId: member.userId,
+      type: 'PLATFORM_MESSAGE',
+      title: input.title,
+      message: input.message,
+      entityType: 'PlatformAnnouncement',
+      entityId: broadcastId,
+      inAppVisible: true,
+    })));
+    if (!notificationData.length) throw new Error('No active members found in the selected companies');
+
+    await prisma.$transaction(async (tx) => {
+      for (let index = 0; index < notificationData.length; index += 500) {
+        await tx.notification.createMany({ data: notificationData.slice(index, index + 500) });
+      }
+      await tx.auditLog.create({
+        data: {
+          organizationId: user.organizationId || null,
+          actorId: user.id,
+          action: 'PLATFORM_ORGANIZATION_MESSAGE_SENT',
+          entityType: 'PlatformAnnouncement',
+          entityId: broadcastId,
+          metadata: JSON.stringify({
+            audience: input.audience,
+            organizationCount: organizations.length,
+            recipientCount: notificationData.length,
+            title: input.title,
+          }),
+        },
+      });
+    }, { maxWait: 10000, timeout: 30000 });
+
+    return { broadcastId, organizationCount: organizations.length, recipientCount: notificationData.length };
+  }
+
   static async getIntegrationPolicies(user: UserSession) {
     requirePlatformAdmin(user);
     const { IntegrationEntitlementService } = await import('./IntegrationEntitlementService');
@@ -75,26 +167,7 @@ export class PlatformAdminService {
         },
       });
 
-      const organizations = await tx.organization.findMany({
-        where: { isActive: true, platformSubscription: { planId: plan.id } },
-        select: { id: true, members: { where: { status: 'ACTIVE', user: { isActive: true } }, select: { userId: true } } },
-      });
-      const providerName = input.provider === 'GOOGLE' ? 'Google' : input.provider.charAt(0) + input.provider.slice(1).toLowerCase();
-      const stateEn = input.enabled ? 'enabled' : 'disabled';
-      const stateAr = input.enabled ? 'تم تفعيله' : 'تم تعطيله';
-      const data = organizations.flatMap((organization) => organization.members.map((member) => ({
-        organizationId: organization.id,
-        userId: member.userId,
-        type: 'SYSTEM_INTEGRATION_POLICY',
-        title: `Integration policy updated / تحديث سياسة التكامل`,
-        message: `${providerName} integration has been ${stateEn} for your plan. / تكامل ${providerName} ${stateAr} ضمن خطتكم.`,
-        entityType: 'PlatformPlanIntegration',
-        entityId: `${plan.id}:${input.provider}`,
-        inAppVisible: true,
-      })));
-      for (let index = 0; index < data.length; index += 500) await tx.notification.createMany({ data: data.slice(index, index + 500) });
-
-      return { changed: true, enabled: input.enabled, notifiedUsers: data.length };
+      return { changed: true, enabled: input.enabled };
     }, { maxWait: 10000, timeout: 30000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
@@ -235,8 +308,9 @@ export class PlatformAdminService {
       if (!organization.isActive) throw new Error('Activate the organization before starting a trial');
       await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${input.organizationId} FOR UPDATE`;
 
-      const plan = await tx.platformPlan.findFirst({ where: { id: input.planId, isActive: true }, select: { id: true, name: true } });
+      const plan = await tx.platformPlan.findFirst({ where: { id: input.planId, isActive: true }, select: { id: true, name: true, trialEnabled: true } });
       if (!plan) throw new Error('Select an active plan for the trial');
+      if (!plan.trialEnabled) throw new Error('Free trials are disabled for this plan');
 
       const existing = await tx.platformSubscription.findUnique({ where: { organizationId: input.organizationId }, select: { id: true, status: true, endsAt: true } });
       if (existing && ['ACTIVE', 'CANCELLED'].includes(existing.status) && (!existing.endsAt || existing.endsAt > now)) {
@@ -317,7 +391,7 @@ export class PlatformAdminService {
         case 'plans': {
           const where = q ? { OR: [{ name: contains(q) }, { slug: contains(q) }] } : {};
           const [count, rows] = await Promise.all([prisma.platformPlan.count({ where }), prisma.platformPlan.findMany({ where, ...pagination, orderBy: { createdAt: 'asc' }, include: { _count: { select: { subscriptions: true } } } })]);
-          total = count; records = rows.map(row => ({ id: row.id, slug: row.slug, name: row.name, descriptionEn: row.descriptionEn, descriptionAr: row.descriptionAr, monthlyPrice: row.monthlyPrice?.toFixed(2) ?? null, annualPrice: row.annualPrice?.toFixed(2) ?? null, currency: row.currency, pricingVersion: row.pricingVersion, catalogRevision: row.catalogRevision, userLimit: row.userLimit, features: (JSON.parse(row.features) as string[]).join(', '), availability: row.availability, recommended: row.recommended, isActive: row.isActive, subscriptions: row._count.subscriptions })); break;
+          total = count; records = rows.map(row => ({ id: row.id, slug: row.slug, name: row.name, descriptionEn: row.descriptionEn, descriptionAr: row.descriptionAr, monthlyPrice: row.monthlyPrice?.toFixed(2) ?? null, annualPrice: row.annualPrice?.toFixed(2) ?? null, currency: row.currency, pricingVersion: row.pricingVersion, catalogRevision: row.catalogRevision, userLimit: row.userLimit, features: sanitizePlanFeatureTokensForPlan(row.slug, parsePlanFeatures(row.features)).join(', '), availability: row.availability, trialEnabled: row.trialEnabled, recommended: row.recommended, isActive: row.isActive, subscriptions: row._count.subscriptions })); break;
         }
         case 'subscriptions': {
           const where = q ? { OR: [{ organization: { name: contains(q) } }, { plan: { name: contains(q) } }, { status: contains(q) }] } : {};
@@ -393,16 +467,17 @@ export class PlatformAdminService {
           const features = split(parsed.features);
           if (!areKnownPlanFeatureTokens(features)) throw new Error('One or more plan features are not supported');
           if (parsed.slug === 'starter' && features.some(feature => feature === 'ai-expanded' || feature === 'ai_research')) throw new Error('Smart Research is available from the Growth plan onward');
+          if (parsed.slug !== 'starter' && parsed.trialEnabled) throw new Error('Only the Starter plan can offer a free trial');
           const existing = id ? await tx.platformPlan.findUniqueOrThrow({ where: { id } }) : null;
           if (existing && existing.slug !== parsed.slug) throw new Error('The plan code is immutable after publication');
           const monthlyPrice = parsed.monthlyPrice === null ? null : new Prisma.Decimal(parsed.monthlyPrice);
           const annualPrice = parsed.annualPrice === null ? null : new Prisma.Decimal(parsed.annualPrice);
           const financialChanged = Boolean(existing && (existing.monthlyPrice?.toFixed(2) !== monthlyPrice?.toFixed(2) || existing.annualPrice?.toFixed(2) !== annualPrice?.toFixed(2) || existing.currency !== parsed.currency));
           const serializedFeatures = JSON.stringify(features);
-          const catalogChanged = Boolean(existing && (financialChanged || existing.slug !== parsed.slug || existing.name !== parsed.name || existing.descriptionEn !== parsed.descriptionEn || existing.descriptionAr !== parsed.descriptionAr || existing.userLimit !== parsed.userLimit || existing.features !== serializedFeatures || existing.availability !== parsed.availability || existing.recommended !== parsed.recommended || existing.isActive !== parsed.isActive));
+          const catalogChanged = Boolean(existing && (financialChanged || existing.slug !== parsed.slug || existing.name !== parsed.name || existing.descriptionEn !== parsed.descriptionEn || existing.descriptionAr !== parsed.descriptionAr || existing.userLimit !== parsed.userLimit || existing.features !== serializedFeatures || existing.availability !== parsed.availability || existing.trialEnabled !== parsed.trialEnabled || existing.recommended !== parsed.recommended || existing.isActive !== parsed.isActive));
           const data = { ...parsed, monthlyPrice, annualPrice, annualDiscountPercent: null, features: serializedFeatures, ...(existing ? { pricingVersion: financialChanged ? existing.pricingVersion + 1 : existing.pricingVersion, catalogRevision: catalogChanged ? existing.catalogRevision + 1 : existing.catalogRevision } : { pricingVersion: 1, catalogRevision: 1 }) };
           const row = id ? await tx.platformPlan.update({ where: { id }, data }) : await tx.platformPlan.create({ data });
-          auditDetails = { pricingChanged: financialChanged, pricingVersion: row.pricingVersion, catalogRevision: row.catalogRevision, currency: row.currency, monthlyPrice: row.monthlyPrice?.toFixed(2) ?? null, annualPrice: row.annualPrice?.toFixed(2) ?? null };
+          auditDetails = { pricingChanged: financialChanged, pricingVersion: row.pricingVersion, catalogRevision: row.catalogRevision, currency: row.currency, monthlyPrice: row.monthlyPrice?.toFixed(2) ?? null, annualPrice: row.annualPrice?.toFixed(2) ?? null, trialEnabled: row.trialEnabled };
           recordId = row.id; break;
         }
         case 'subscriptions': {
@@ -482,5 +557,171 @@ export class PlatformAdminService {
       }
       await audit(tx, user, resource, id, 'deleted');
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }
+
+  /**
+   * Permanently removes a tenant and its tenant-owned records. This is kept
+   * separate from the generic platform CRUD path because deletion is an
+   * irreversible, high-risk operation that needs its own authorization flow.
+   */
+  static async removeOrganization(user: UserSession, id: string) {
+    requirePlatformAdmin(user);
+    if (id === user.organizationId) throw new Error('Your current platform workspace cannot be deleted');
+
+    const storageCleanup = await prisma.$transaction(async (tx) => {
+      const organization = await tx.organization.findUnique({
+        where: { id },
+        select: { id: true, name: true, logoKey: true, logoProvider: true },
+      });
+      if (!organization) throw new Error('Company not found');
+
+      const members = await tx.organizationMember.findMany({
+        where: { organizationId: id },
+        select: { userId: true },
+      });
+      const memberUserIds = [...new Set(members.map((member) => member.userId))];
+      const storageObjects: Array<{ key: string; provider: string }> = [];
+      const addStorage = (key: string | null | undefined, provider: string | null | undefined) => {
+        if (key) storageObjects.push({ key, provider: provider || 'local' });
+      };
+
+      addStorage(organization.logoKey, organization.logoProvider);
+      const [schools, clients, attachments, messageAttachments, proposalTemplates, proposals] = await Promise.all([
+        tx.school.findMany({ where: { organizationId: id }, select: { logoKey: true, logoProvider: true } }),
+        tx.client.findMany({ where: { organizationId: id }, select: { logoKey: true, logoProvider: true } }),
+        tx.attachment.findMany({ where: { OR: [{ organizationId: id }, { ticket: { organizationId: id } }, { note: { ticket: { organizationId: id } } }] }, select: { storageKey: true, storageProvider: true } }),
+        tx.messageAttachment.findMany({ where: { OR: [{ organizationId: id }, { message: { organizationId: id } }] }, select: { storageKey: true, storageProvider: true } }),
+        tx.proposalTemplate.findMany({ where: { organizationId: id }, select: { pdfStorageKey: true, pdfStorageProvider: true } }),
+        tx.proposal.findMany({ where: { organizationId: id }, select: { generatedPdfKey: true, generatedPdfProvider: true } }),
+      ]);
+      schools.forEach((school) => addStorage(school.logoKey, school.logoProvider));
+      clients.forEach((client) => addStorage(client.logoKey, client.logoProvider));
+      attachments.forEach((attachment) => addStorage(attachment.storageKey, attachment.storageProvider));
+      messageAttachments.forEach((attachment) => addStorage(attachment.storageKey, attachment.storageProvider));
+      proposalTemplates.forEach((template) => addStorage(template.pdfStorageKey, template.pdfStorageProvider));
+      proposals.forEach((proposal) => addStorage(proposal.generatedPdfKey, proposal.generatedPdfProvider));
+
+      // Delete association and child rows before the tenant rows that own them.
+      await tx.socialConversationLabel.deleteMany({ where: { conversation: { organizationId: id } } });
+      await tx.socialConversationAssignment.deleteMany({ where: { organizationId: id } });
+      await tx.socialMessage.deleteMany({ where: { organizationId: id } });
+      await tx.socialConversation.deleteMany({ where: { organizationId: id } });
+      await tx.socialLabel.deleteMany({ where: { organizationId: id } });
+      await tx.socialConnection.deleteMany({ where: { organizationId: id } });
+
+      await tx.mcpOAuthRefreshToken.deleteMany({ where: { organizationId: id } });
+      await tx.mcpOAuthAuthorizationCode.deleteMany({ where: { organizationId: id } });
+      await tx.mcpAccessToken.deleteMany({ where: { organizationId: id } });
+
+      await tx.customerEmail.deleteMany({ where: { organizationId: id } });
+      await tx.externalIntegration.deleteMany({ where: { organizationId: id } });
+      await tx.canvaConnection.deleteMany({ where: { organizationId: id } });
+      await tx.metaOAuthSession.deleteMany({ where: { organizationId: id } });
+
+      await tx.registrationSubmission.deleteMany({ where: { organizationId: id } });
+      await tx.registrationForm.deleteMany({ where: { organizationId: id } });
+      await tx.documentPermission.deleteMany({ where: { organizationId: id } });
+      await tx.documentVersion.deleteMany({ where: { organizationId: id } });
+      await tx.document.deleteMany({ where: { organizationId: id } });
+      await tx.workflowExecution.deleteMany({ where: { organizationId: id } });
+      await tx.workflow.deleteMany({ where: { organizationId: id } });
+      await tx.customFieldValue.deleteMany({ where: { organizationId: id } });
+      await tx.customFieldDefinition.deleteMany({ where: { organizationId: id } });
+
+      await tx.leadDiscoveryImport.deleteMany({ where: { organizationId: id } });
+      await tx.leadDiscoveryJob.deleteMany({ where: { organizationId: id } });
+      await tx.schoolApprovalRequest.deleteMany({ where: { organizationId: id } });
+      await tx.ticketApprovalRequest.deleteMany({ where: { organizationId: id } });
+      await tx.operationApprovalRequest.deleteMany({ where: { organizationId: id } });
+      await tx.roleApprovalRequest.deleteMany({ where: { organizationId: id } });
+
+      await tx.calendarEventAssignee.deleteMany({ where: { event: { organizationId: id } } });
+      await tx.calendarEvent.deleteMany({ where: { organizationId: id } });
+      await tx.proposal.deleteMany({ where: { organizationId: id } });
+      await tx.proposalTemplate.deleteMany({ where: { organizationId: id } });
+      await tx.attachment.deleteMany({ where: { organizationId: id } });
+      await tx.messageAttachment.deleteMany({ where: { organizationId: id } });
+      await tx.notificationDelivery.deleteMany({ where: { notification: { organizationId: id } } });
+      await tx.notification.deleteMany({ where: { organizationId: id } });
+
+      await tx.chatParticipant.deleteMany({ where: { conversation: { organizationId: id } } });
+      await tx.chatMessage.deleteMany({ where: { conversation: { organizationId: id } } });
+      await tx.chatConversation.deleteMany({ where: { organizationId: id } });
+      await tx.messageRecipient.deleteMany({ where: { message: { organizationId: id } } });
+      await tx.message.deleteMany({ where: { organizationId: id } });
+      await tx.messageGroupMember.deleteMany({ where: { group: { organizationId: id } } });
+      await tx.messageGroup.deleteMany({ where: { organizationId: id } });
+
+      await tx.activityEvent.deleteMany({ where: { organizationId: id } });
+      await tx.todo.deleteMany({ where: { organizationId: id } });
+      await tx.auditLog.deleteMany({ where: { organizationId: id } });
+      await tx.schoolResearchJob.deleteMany({ where: { organizationId: id } });
+      await tx.schoolAssignment.deleteMany({ where: { organizationId: id } });
+      await tx.taskTypeMember.deleteMany({ where: { taskType: { organizationId: id } } });
+      await tx.ticketAssignee.deleteMany({ where: { ticket: { organizationId: id } } });
+      await tx.assignmentHistory.deleteMany({ where: { ticket: { organizationId: id } } });
+      await tx.communicationAttempt.deleteMany({ where: { ticket: { organizationId: id } } });
+      await tx.meetingDetails.deleteMany({ where: { ticket: { organizationId: id } } });
+      await tx.ticket.deleteMany({ where: { organizationId: id } });
+
+      await tx.crmTask.deleteMany({ where: { organizationId: id } });
+      await tx.taskType.deleteMany({ where: { organizationId: id } });
+      await tx.invoice.deleteMany({ where: { organizationId: id } });
+      await tx.dealAssignee.deleteMany({ where: { deal: { organizationId: id } } });
+      await tx.deal.deleteMany({ where: { organizationId: id } });
+      await tx.pipelineStage.deleteMany({ where: { organizationId: id } });
+      await tx.pipeline.deleteMany({ where: { organizationId: id } });
+      await tx.leadActivity.deleteMany({ where: { organizationId: id } });
+      await tx.contact.deleteMany({ where: { organizationId: id } });
+      await tx.lead.deleteMany({ where: { organizationId: id } });
+      await tx.client.deleteMany({ where: { organizationId: id } });
+      await tx.school.deleteMany({ where: { organizationId: id } });
+
+      await tx.dataImport.deleteMany({ where: { organizationId: id } });
+      await tx.aiGatewayUsageLog.deleteMany({ where: { organizationId: id } });
+      await tx.searchProviderUsageLog.deleteMany({ where: { organizationId: id } });
+      await tx.organizationAiProvider.deleteMany({ where: { organizationId: id } });
+      await tx.organizationAiUsagePolicy.deleteMany({ where: { organizationId: id } });
+      await tx.platformSupportCase.deleteMany({ where: { organizationId: id } });
+      await tx.operationExecution.deleteMany({ where: { organizationId: id } });
+      await tx.messageTemplate.deleteMany({ where: { organizationId: id } });
+      await tx.userNotificationPreference.deleteMany({ where: { organizationId: id } });
+      await tx.organizationInvite.deleteMany({ where: { organizationId: id } });
+      await tx.planUpgradeRequest.deleteMany({ where: { organizationId: id } });
+      await tx.platformSubscription.deleteMany({ where: { organizationId: id } });
+
+      // Remove memberships first, then only delete user accounts that are not
+      // shared with another company. Platform administrator accounts remain.
+      await tx.organizationMember.deleteMany({ where: { organizationId: id } });
+      for (const userId of memberUserIds) {
+        const target = await tx.user.findUnique({ where: { id: userId }, select: { isPlatformAdmin: true, role: { select: { name: true } } } });
+        if (!target || target.isPlatformAdmin || target.role?.name === 'PLATFORM_ADMIN') continue;
+        const otherMemberships = await tx.organizationMember.count({ where: { userId } });
+        if (otherMemberships === 0) await tx.user.delete({ where: { id: userId } });
+      }
+
+      await tx.team.deleteMany({ where: { organizationId: id } });
+      await tx.department.deleteMany({ where: { organizationId: id } });
+      await tx.role.deleteMany({ where: { organizationId: id, users: { none: {} }, organizationMembers: { none: {} }, organizationInvites: { none: {} } } });
+      await tx.organizationSettings.deleteMany({ where: { organizationId: id } });
+      await tx.organization.delete({ where: { id } });
+      await audit(tx, user, 'organizations', id, 'deleted', { companyName: organization.name, permanent: true });
+
+      return { storageObjects };
+    }, { maxWait: 10000, timeout: 60000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+
+    const uniqueStorageObjects = [...new Map(storageCleanup.storageObjects.map((item) => [`${item.provider}:${item.key}`, item])).values()];
+    const storageFailures: string[] = [];
+    await Promise.all(uniqueStorageObjects.map(async ({ key, provider }) => {
+      try {
+        await getStorageProvider(provider === 's3' ? 's3' : 'local').delete(key);
+      } catch {
+        storageFailures.push(key);
+      }
+    }));
+    if (storageFailures.length) {
+      throw new Error(`Company deleted, but ${storageFailures.length} file(s) could not be removed`);
+    }
+    return { deletedCompanyId: id, deletedStorageObjects: uniqueStorageObjects.length };
   }
 }

@@ -49,6 +49,7 @@ jobs:
       RUN_RATE_LIMITER_DB: "1"
       RUN_TENANT_CRUD_DB: "1"
       RUN_RESOURCE_GUARD_DB: "1"
+      RUN_PLATFORM_ORG_DELETE_DB: "1"
 
     steps:
       - uses: actions/checkout@v4
