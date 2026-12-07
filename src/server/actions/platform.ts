@@ -3,7 +3,8 @@
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { revalidatePath } from 'next/cache';
-import { requireAuth } from '@/lib/auth/session';
+import prisma from '@/lib/db/prisma';
+import { requireAuth, verifyPassword } from '@/lib/auth/session';
 import { platformResources } from '@/lib/platform/types';
 import { assertPlatformResourceMutationAllowed } from '@/lib/platform/access';
 import { PlatformAdminService } from '@/server/services/PlatformAdminService';
@@ -40,6 +41,23 @@ export async function deletePlatformRecordAction(resource: string, id: string) {
     await PlatformAdminService.remove(user, parsedResource, z.string().min(1).max(100).parse(id));
     refresh(); return { success: true as const };
   } catch (error) { return { success: false as const, error: errorMessage(error) }; }
+}
+
+export async function deleteOrganizationAction(id: string, password: string) {
+  try {
+    const user = await requireAuth();
+    const parsedId = z.string().min(1).max(100).parse(id);
+    const parsedPassword = z.string().min(1).max(200).parse(password);
+    const account = await prisma.user.findUnique({ where: { id: user.id }, select: { passwordHash: true } });
+    if (!account || !(await verifyPassword(parsedPassword, account.passwordHash))) {
+      return { success: false as const, error: 'Incorrect password' };
+    }
+    const result = await PlatformAdminService.removeOrganization(user, parsedId);
+    refresh();
+    return { success: true as const, ...result };
+  } catch (error) {
+    return { success: false as const, error: errorMessage(error) };
+  }
 }
 
 export async function saveAiResearchSettingsAction(input: unknown) {
